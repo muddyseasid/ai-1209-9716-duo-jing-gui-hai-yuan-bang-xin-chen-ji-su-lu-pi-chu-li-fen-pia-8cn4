@@ -72,6 +72,42 @@ class BenchMetrics:
 
 
 @dataclass(frozen=True)
+class RecoveryBenchMetrics:
+    items: int
+    lot_count: int
+    batch_size: int
+    elapsed_ms: float
+    baseline_elapsed_ms: float
+    items_per_sec: float
+    peak_memory_kb: float
+    baseline_peak_memory_kb: float
+    max_weight_diff: float
+    max_bias_diff: float
+    parity_passed: bool
+    within_time_baseline: bool
+    within_memory_baseline: bool
+    passed: bool
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "items": self.items,
+            "lot_count": self.lot_count,
+            "batch_size": self.batch_size,
+            "elapsed_ms": round(self.elapsed_ms, 3),
+            "baseline_elapsed_ms": round(self.baseline_elapsed_ms, 3),
+            "items_per_sec": round(self.items_per_sec, 2),
+            "peak_memory_kb": round(self.peak_memory_kb, 2),
+            "baseline_peak_memory_kb": round(self.baseline_peak_memory_kb, 2),
+            "max_weight_diff": self.max_weight_diff,
+            "max_bias_diff": self.max_bias_diff,
+            "parity_passed": self.parity_passed,
+            "within_time_baseline": self.within_time_baseline,
+            "within_memory_baseline": self.within_memory_baseline,
+            "passed": self.passed,
+        }
+
+
+@dataclass(frozen=True)
 class FaultReplaySummary:
     seed: int
     parity_passed: bool

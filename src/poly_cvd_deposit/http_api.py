@@ -20,6 +20,7 @@ REGISTERED_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/api/v1/cvd/state", "description": "Active policy snapshot and weights"},
     {"method": "POST", "path": "/api/v1/cvd/batches", "description": "Submit furnace rod deposition batch"},
     {"method": "POST", "path": "/api/v1/cvd/policies/rollback", "description": "Rollback to target policy revision"},
+    {"method": "POST", "path": "/api/v1/cvd/lots/recover", "description": "Selectively restore frozen lots from re-submitted evidence"},
     {"method": "GET", "path": "/api/v1/cvd/audit", "description": "Recent commits and policy audit trail"},
 )
 
@@ -66,6 +67,26 @@ def dispatch_request(
             return 400, {"error": "bad_request", "detail": str(exc)}
         except (OptimisticLockError, IdempotencyConflictError, PolicyVersionMismatchError) as exc:
             return 409, {"error": "conflict", "detail": str(exc)}
+
+    if method == "POST" and path == "/api/v1/cvd/lots/recover":
+        try:
+            payload = json.loads(body_bytes.decode("utf-8") or "{}")
+            if not isinstance(payload, dict):
+                return 400, {"error": "invalid_payload", "detail": "JSON body must be an object"}
+            lots = payload.get("lots")
+            if not isinstance(lots, list) or not lots:
+                return 400, {"error": "bad_request", "detail": "lots must be a non-empty list"}
+            result = coordinator.recover_frozen_lots(
+                lots,
+                recovery_id=payload.get("recovery_id"),
+                expected_revision=payload.get("expected_revision"),
+                batch_size=payload.get("batch_size"),
+            )
+            return 200, result
+        except OptimisticLockError as exc:
+            return 409, {"error": "conflict", "detail": str(exc)}
+        except (TypeError, ValueError, json.JSONDecodeError, InvalidReadingError) as exc:
+            return 400, {"error": "bad_request", "detail": str(exc)}
 
     if method == "POST" and path == "/api/v1/cvd/policies/rollback":
         try:

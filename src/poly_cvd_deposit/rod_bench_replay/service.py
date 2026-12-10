@@ -13,7 +13,7 @@ from poly_cvd_deposit.popcorn_defect_gate import PopcornDefectGate
 from poly_cvd_deposit.rod_canonical_agg import FurnaceShardPartial, RodCanonicalAggregator
 from poly_cvd_deposit.trichloro_norm import NormalizedRodSample, TrichloroNormalizer
 
-from .contracts import BenchMetrics, FaultReplaySummary, FiveWayParityReport, ModeOutcome
+from .contracts import BenchMetrics, FaultReplaySummary, FiveWayParityReport, ModeOutcome, RecoveryBenchMetrics
 
 
 def default_bench_policy() -> PolicySnapshot:
@@ -160,6 +160,85 @@ class RodBenchReplaySuite:
         tracemalloc.stop()
 
         return BenchMetrics(items, batch_size, dt_full * 1000.0, items / dt_full, peak_bytes / 1024.0, dt_full / dt_half, out.valid_samples)
+
+    def run_recovery_bench(
+        self,
+        items: int = 1000,
+        lot_count: int = 10,
+        batch_size: int = 50,
+        policy: PolicySnapshot | None = None,
+        seed: int = 101,
+        tolerance: float = 1e-11,
+        time_slack_factor: float = 3.0,
+    ) -> RecoveryBenchMetrics:
+        """Benchmark selective lot recovery: shuffled per-lot re-slices vs full-batch recompute.
+
+        Splits ``items`` readings into ``lot_count`` frozen-lot evidence sets, then for each
+        lot verifies that out-of-order micro-batch splitting reproduces the full-batch curve
+        update within ``tolerance``. Wall time and tracemalloc peak are compared against the
+        existing single-pass full-topology baseline over the same readings; the time check
+        allows ``time_slack_factor`` headroom for per-lot fixed costs while the memory peak
+        must not exceed the baseline at all.
+        """
+        active_policy = policy or default_bench_policy()
+        readings, window = generate_synthetic_readings(items, seed=seed, include_faults=False)
+        lots: list[list[RodSensorReading]] = [[] for _ in range(max(1, lot_count))]
+        for idx, reading in enumerate(readings):
+            lots[idx % len(lots)].append(reading)
+
+        t0 = time.perf_counter()
+        self._run_slice_topology("bench_recovery_baseline", "BENCH-REC-BASE", readings, window, active_policy, batch_size, True)
+        baseline_ms = max(time.perf_counter() - t0, 1e-6) * 1000.0
+
+        tracemalloc.start()
+        self._run_slice_topology("bench_recovery_baseline_mem", "BENCH-REC-BASE", readings, window, active_policy, batch_size, True)
+        _, baseline_peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+
+        def _recover_all() -> tuple[float, float]:
+            rng = random.Random(seed + 7)
+            max_w = max_b = 0.0
+            for lot_idx, lot_readings in enumerate(lots):
+                shuffled = list(lot_readings)
+                rng.shuffle(shuffled)
+                out_shuffled = self._run_slice_topology(
+                    "recovery_shuffled", f"REC-{lot_idx:03d}", shuffled, window, active_policy, batch_size, True
+                )
+                out_full = self._run_slice_topology(
+                    "recovery_full", f"REC-{lot_idx:03d}", lot_readings, window, active_policy, max(len(lot_readings), 1), True
+                )
+                max_w = max(max_w, max(abs(a - b) for a, b in zip(out_shuffled.weights_after, out_full.weights_after)))
+                max_b = max(max_b, abs(out_shuffled.bias_after - out_full.bias_after))
+            return max_w, max_b
+
+        t0 = time.perf_counter()
+        max_w, max_b = _recover_all()
+        recovery_ms = max(time.perf_counter() - t0, 1e-6) * 1000.0
+
+        tracemalloc.start()
+        _recover_all()
+        _, recovery_peak = tracemalloc.get_traced_memory()
+        tracemalloc.stop()
+
+        parity_passed = max(max_w, max_b) <= tolerance
+        within_memory = recovery_peak <= baseline_peak
+        within_time = recovery_ms <= baseline_ms * time_slack_factor + 20.0
+        return RecoveryBenchMetrics(
+            items=items,
+            lot_count=len(lots),
+            batch_size=batch_size,
+            elapsed_ms=recovery_ms,
+            baseline_elapsed_ms=baseline_ms,
+            items_per_sec=items / (recovery_ms / 1000.0),
+            peak_memory_kb=recovery_peak / 1024.0,
+            baseline_peak_memory_kb=baseline_peak / 1024.0,
+            max_weight_diff=max_w,
+            max_bias_diff=max_b,
+            parity_passed=parity_passed,
+            within_time_baseline=within_time,
+            within_memory_baseline=within_memory,
+            passed=parity_passed and within_memory and within_time,
+        )
 
     def run_fault_replay(self, seed: int = 42, policy: PolicySnapshot | None = None) -> FaultReplaySummary:
         active_policy = policy or default_bench_policy()

@@ -237,18 +237,88 @@ class CvdVersionWalStore:
                                {"retracted_revision": committed_rev, "restored_from_revision": base_rev, "frozen_lots": list(frozen_lots)})
             return RetractReceipt(lot_id, new_rev, base_rev, frozen_lots, restored)
 
+    def _row_to_commit_record(self, r: sqlite3.Row) -> LotCommitRecord:
+        return LotCommitRecord(
+            r["lot_id"], r["idempotency_key"], r["payload_digest"], r["policy_version"],
+            int(r["base_revision"]), int(r["committed_revision"]), r["status"], int(r["valid_samples"]),
+            int(r["quarantined_shards"]), int(r["downweighted_shards"]), r["gate_decision"],
+            tuple(float(v) for v in json.loads(r["weights_after_json"])), float(r["bias_after"]), int(r["created_at_ms"]),
+        )
+
+    def get_lot_record(self, lot_id: str) -> LotCommitRecord | None:
+        with self._lock:
+            row = self._conn.execute("SELECT * FROM lot_commits WHERE lot_id = ?", (lot_id,)).fetchone()
+            return self._row_to_commit_record(row) if row is not None else None
+
+    def list_frozen_lots(self) -> tuple[str, ...]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT lot_id FROM lot_commits WHERE status = 'FROZEN' ORDER BY committed_revision"
+            ).fetchall()
+            return tuple(r["lot_id"] for r in rows)
+
+    def restore_lot(
+        self, *, lot_id: str, payload_digest: str, policy_version: str,
+        expected_revision: int, valid_samples: int, quarantined_shards: int,
+        downweighted_shards: int, gate_decision: str, weights_after: tuple[float, ...],
+        bias_after: float, step_increment: int,
+    ) -> CommitReceipt:
+        """Selectively unfreeze one lot and re-commit its recomputed update on the active revision.
+
+        The evidence digest must reproduce the originally committed payload, and the
+        optimistic-lock revision is re-checked inside the write transaction so a
+        concurrent rollback/retraction prevents the stale result from being posted.
+        """
+        with self._write_tx():
+            row = self._conn.execute("SELECT * FROM lot_commits WHERE lot_id = ?", (lot_id,)).fetchone()
+            if row is None:
+                raise PolicyNotFoundError(f"Lot {lot_id} not found")
+            status = row["status"]
+            if status == "COMMITTED":
+                if row["payload_digest"] != payload_digest:
+                    raise IdempotencyConflictError(f"Lot {lot_id} already committed with a different payload")
+                active = self.get_active_snapshot()
+                return CommitReceipt(
+                    "COMMITTED", lot_id, row["idempotency_key"], int(row["committed_revision"]),
+                    row["policy_version"], True,
+                    tuple(float(v) for v in json.loads(row["weights_after_json"])),
+                    float(row["bias_after"]), active.step_count,
+                )
+            if status != "FROZEN":
+                raise PolicyVersionMismatchError(f"Lot {lot_id} is {status}; only FROZEN lots can be restored")
+            if row["payload_digest"] != payload_digest:
+                raise IdempotencyConflictError(f"Evidence digest mismatch for frozen lot {lot_id}")
+            active = self.get_active_snapshot()
+            if active.policy_version != policy_version:
+                raise PolicyVersionMismatchError(f"Policy {policy_version} != active {active.policy_version}")
+            if active.revision != expected_revision:
+                raise OptimisticLockError(f"Expected revision {expected_revision}, active is {active.revision}")
+            new_rev = active.revision + 1
+            self._conn.execute("UPDATE policy_revisions SET status = 'SUPERSEDED' WHERE revision = ?", (active.revision,))
+            next_snap = active.evolve(
+                revision=new_rev, status="ACTIVE", weights=tuple(float(v) for v in weights_after),
+                bias=float(bias_after), step_count=active.step_count + int(step_increment),
+                created_at_ms=_now_ms(), restored_from_revision=None,
+            )
+            self._insert_revision(next_snap)
+            self._conn.execute(
+                "UPDATE lot_commits SET status = 'COMMITTED', base_revision = ?, committed_revision = ?, "
+                "valid_samples = ?, quarantined_shards = ?, downweighted_shards = ?, gate_decision = ?, "
+                "weights_after_json = ?, bias_after = ?, created_at_ms = ? WHERE lot_id = ?",
+                (expected_revision, new_rev, int(valid_samples), int(quarantined_shards),
+                 int(downweighted_shards), gate_decision, json.dumps(list(next_snap.weights)),
+                 next_snap.bias, _now_ms(), lot_id),
+            )
+            self._append_audit("LOT_RESTORE", next_snap.policy_version, new_rev, lot_id,
+                               f"Restored {lot_id} ({gate_decision})",
+                               {"valid_samples": valid_samples, "restored_from_status": "FROZEN",
+                                "previous_committed_revision": int(row["committed_revision"])})
+            return CommitReceipt("COMMITTED", lot_id, row["idempotency_key"], new_rev, next_snap.policy_version, False, next_snap.weights, next_snap.bias, next_snap.step_count)
+
     def list_commits(self, limit: int = 50) -> list[LotCommitRecord]:
         with self._lock:
             rows = self._conn.execute("SELECT * FROM lot_commits ORDER BY committed_revision DESC LIMIT ?", (limit,)).fetchall()
-            return [
-                LotCommitRecord(
-                    r["lot_id"], r["idempotency_key"], r["payload_digest"], r["policy_version"],
-                    int(r["base_revision"]), int(r["committed_revision"]), r["status"], int(r["valid_samples"]),
-                    int(r["quarantined_shards"]), int(r["downweighted_shards"]), r["gate_decision"],
-                    tuple(float(v) for v in json.loads(r["weights_after_json"])), float(r["bias_after"]), int(r["created_at_ms"]),
-                )
-                for r in rows
-            ]
+            return [self._row_to_commit_record(r) for r in rows]
 
     def list_audit_entries(self, limit: int = 50) -> list[PolicyAuditEntry]:
         with self._lock:

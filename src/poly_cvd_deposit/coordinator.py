@@ -9,10 +9,15 @@ from typing import Iterable, Mapping
 from poly_cvd_deposit.belljar_lot_in import BelljarLotIngestor, RodSensorReading, WindowSpec, parse_reading
 from poly_cvd_deposit.cvd_version_wal import (
     CvdVersionWalStore,
+    FrozenLotInfo,
+    LotRecoveryReceipt,
+    OptimisticLockError,
     PolicySnapshot,
     PolicyVersionMismatchError,
+    RestoredLotInfo,
     RetractReceipt,
     RollbackReceipt,
+    IdempotencyConflictError,
 )
 from poly_cvd_deposit.deposition_accum import DepositionGradientAccumulator
 from poly_cvd_deposit.popcorn_defect_gate import PopcornDefectGate
@@ -94,6 +99,10 @@ class PolyCvdCoordinator:
         resolved_db = str(db_path if db_path is not None else os.environ.get("CVD_DB_PATH", ":memory:"))
         self._micro_batch_size = int(cfg.get("micro_batch_size", 16))
         self._sentinels = tuple(float(v) for v in cfg.get("sentinel_values", [-9999.0, -999.0, 99999.0]))
+        self._feed_ratio_band = (
+            float(cfg.get("feed_ratio_calibration_min", 0.10)),
+            float(cfg.get("feed_ratio_calibration_max", 0.30)),
+        )
         self._wal = CvdVersionWalStore(resolved_db, initial_policy=_build_initial_policy(cfg))
         self._ingestor = BelljarLotIngestor(default_batch_size=self._micro_batch_size)
         self._normalizer = TrichloroNormalizer(sentinels=self._sentinels)
@@ -144,6 +153,184 @@ class PolyCvdCoordinator:
     def retract_lot(self, lot_id: str, reason: str = "late_lot_retraction") -> RetractReceipt:
         return self._wal.retract_lot(lot_id, reason=reason)
 
+    def _evaluate_recovery_evidence(
+        self,
+        lot_id: str,
+        record_digest: str,
+        entry: Mapping[str, object],
+    ) -> tuple[list[RodSensorReading] | None, WindowSpec | None, str | None, FrozenLotInfo | None]:
+        """Validate re-submitted evidence for a frozen lot before any pipeline rerun.
+
+        Returns (parsed, window, digest, None) when the evidence is admissible, or
+        (None, None, None, FrozenLotInfo) with the reason the lot must stay frozen.
+        """
+        raw_readings = entry.get("readings")
+        raw_window = entry.get("window")
+        if not raw_readings or not isinstance(raw_window, (Mapping, WindowSpec)):
+            return None, None, None, FrozenLotInfo(lot_id, "no_evidence_submitted")
+        try:
+            win = (
+                raw_window
+                if isinstance(raw_window, WindowSpec)
+                else WindowSpec(
+                    window_start_ms=int(raw_window["window_start_ms"]),
+                    window_end_ms=int(raw_window["window_end_ms"]),
+                    late_grace_ms=int(raw_window.get("late_grace_ms", 0)),
+                )
+            )
+            parsed = [parse_reading(r) for r in raw_readings]  # type: ignore[union-attr]
+        except (KeyError, TypeError, ValueError) as exc:
+            return None, None, None, FrozenLotInfo(lot_id, "invalid_evidence_payload", str(exc))
+        digest = _compute_payload_digest(lot_id, win, parsed)
+        if digest != record_digest:
+            return None, None, None, FrozenLotInfo(
+                lot_id, "evidence_digest_mismatch", "evidence does not reproduce the committed payload"
+            )
+        accepted, _ = self._ingestor.gate_window(parsed, win)
+        valid_readings, *_ = self._normalizer.filter_valid_readings(accepted)
+        if not valid_readings:
+            return None, None, None, FrozenLotInfo(lot_id, "no_valid_readings_in_window")
+        lo, hi = self._feed_ratio_band
+        offenders = [r for r in valid_readings if not (lo <= r.tcs_h2_ratio <= hi)]
+        if offenders:
+            return None, None, None, FrozenLotInfo(
+                lot_id,
+                "feed_ratio_out_of_calibration",
+                f"{len(offenders)}/{len(valid_readings)} readings outside [{lo}, {hi}]",
+            )
+        return parsed, win, digest, None
+
+    def recover_frozen_lots(
+        self,
+        lots: Iterable[Mapping[str, object]],
+        *,
+        recovery_id: str | None = None,
+        expected_revision: int | None = None,
+        batch_size: int | None = None,
+    ) -> dict[str, object]:
+        """Selectively restore frozen lots whose re-submitted evidence re-passes the pipeline.
+
+        Each admissible lot is recomputed under the current active snapshot and committed
+        with an optimistic-lock revision check inside the WAL transaction, so a concurrent
+        rollback/retraction leaves the lot frozen instead of posting a stale result. Lots
+        with insufficient evidence stay FROZEN and are enumerated on the receipt.
+        """
+        active0 = self._wal.get_active_snapshot()
+        base_rev = active0.revision if expected_revision is None else int(expected_revision)
+        if base_rev != active0.revision:
+            raise OptimisticLockError(f"Recovery base revision {base_rev} != active {active0.revision}")
+        chunk_size = batch_size or self._micro_batch_size
+
+        restored: list[RestoredLotInfo] = []
+        still_frozen: list[FrozenLotInfo] = []
+        skipped: list[FrozenLotInfo] = []
+
+        for entry in lots:
+            if not isinstance(entry, Mapping) or "lot_id" not in entry:
+                skipped.append(FrozenLotInfo("", "invalid_lot_entry"))
+                continue
+            lot_id = str(entry["lot_id"])
+            record = self._wal.get_lot_record(lot_id)
+            if record is None:
+                skipped.append(FrozenLotInfo(lot_id, "lot_not_found"))
+                continue
+            if record.status != "FROZEN":
+                skipped.append(FrozenLotInfo(lot_id, f"lot_status_{record.status.lower()}"))
+                continue
+
+            parsed, win, digest, hold = self._evaluate_recovery_evidence(lot_id, record.payload_digest, entry)
+            if hold is not None:
+                still_frozen.append(hold)
+                continue
+            assert parsed is not None and win is not None and digest is not None
+
+            policy = self._wal.get_active_snapshot()
+            _, _, _, shard_plan, candidate = self._execute_pipeline(lot_id, parsed, win, chunk_size, policy)
+            verdict = self._gate.verify_commit_gate(candidate, shard_plan, self._wal.get_active_snapshot())
+            if not verdict.allowed:
+                still_frozen.append(FrozenLotInfo(lot_id, "commit_gate_rejected", verdict.reason))
+                continue
+            try:
+                receipt = self._wal.restore_lot(
+                    lot_id=lot_id,
+                    payload_digest=digest,
+                    policy_version=policy.policy_version,
+                    expected_revision=policy.revision,
+                    valid_samples=candidate.valid_samples,
+                    quarantined_shards=shard_plan.quarantined_count,
+                    downweighted_shards=shard_plan.downweighted_count,
+                    gate_decision=verdict.decision,
+                    weights_after=candidate.weights_after,
+                    bias_after=candidate.bias_after,
+                    step_increment=candidate.step_increment,
+                )
+            except OptimisticLockError as exc:
+                still_frozen.append(FrozenLotInfo(lot_id, "revision_conflict_rollback_interleaved", str(exc)))
+                continue
+            except IdempotencyConflictError as exc:
+                still_frozen.append(FrozenLotInfo(lot_id, "evidence_digest_mismatch", str(exc)))
+                continue
+            restored.append(
+                RestoredLotInfo(
+                    lot_id, receipt.revision, receipt.policy_version, candidate.valid_samples,
+                    verdict.decision, receipt.weights, receipt.bias, receipt.step_count,
+                )
+            )
+
+        final = self._wal.get_active_snapshot()
+        rec_id = recovery_id or hashlib.sha256(
+            f"recovery:{base_rev}:{','.join(sorted(r.lot_id for r in restored))}".encode("utf-8")
+        ).hexdigest()[:16]
+        return LotRecoveryReceipt(
+            recovery_id=rec_id,
+            base_revision=base_rev,
+            active_revision=final.revision,
+            restored_lots=tuple(restored),
+            still_frozen_lots=tuple(still_frozen),
+            skipped_lots=tuple(skipped),
+            remaining_frozen_lots=self._wal.list_frozen_lots(),
+            weights=final.weights,
+            bias=final.bias,
+            step_count=final.step_count,
+        ).to_dict()
+
+    def _execute_pipeline(
+        self,
+        lot_id: str,
+        parsed: list[RodSensorReading],
+        win: WindowSpec,
+        chunk_size: int,
+        policy: PolicySnapshot,
+    ):
+        """Run the deterministic ingest -> normalize -> aggregate -> gate -> accumulate chain.
+
+        Normalization sorts samples by canonical key before slicing, so any input
+        arrival order (including shuffled recovery evidence) yields bit-identical
+        micro-batch splits and the same curve update as a full-batch recompute.
+        """
+        ingested = self._ingestor.ingest_and_slice(
+            lot_id,
+            parsed,
+            win,
+            batch_size=chunk_size,
+            pad_to_batch=True,
+        )
+        norm_batch = self._normalizer.normalize_slices(lot_id, ingested.slices, policy)
+        agg = self._aggregator.aggregate_batch(lot_id, norm_batch.samples, policy)
+        shard_plan = self._gate.evaluate_shards(agg, policy)
+
+        state = self._accumulator.init_state(policy)
+        for idx in range(0, len(norm_batch.samples), chunk_size):
+            chunk = norm_batch.samples[idx : idx + chunk_size]
+            state = self._accumulator.accumulate_micro_batch(
+                state,
+                chunk,
+                policy,
+                shard_factors=shard_plan.shard_factors,
+            )
+        candidate = self._accumulator.finalize_lot(lot_id, state, policy)
+        return ingested, norm_batch, agg, shard_plan, candidate
+
     def process_lot(
         self,
         lot_id: str,
@@ -170,27 +357,9 @@ class PolyCvdCoordinator:
         exp_rev = policy.revision if expected_revision is None else int(expected_revision)
 
         chunk_size = batch_size or self._micro_batch_size
-        ingested = self._ingestor.ingest_and_slice(
-            lot_id,
-            parsed,
-            win,
-            batch_size=chunk_size,
-            pad_to_batch=True,
+        ingested, norm_batch, agg, shard_plan, candidate = self._execute_pipeline(
+            lot_id, parsed, win, chunk_size, policy
         )
-        norm_batch = self._normalizer.normalize_slices(lot_id, ingested.slices, policy)
-        agg = self._aggregator.aggregate_batch(lot_id, norm_batch.samples, policy)
-        shard_plan = self._gate.evaluate_shards(agg, policy)
-
-        state = self._accumulator.init_state(policy)
-        for idx in range(0, len(norm_batch.samples), chunk_size):
-            chunk = norm_batch.samples[idx : idx + chunk_size]
-            state = self._accumulator.accumulate_micro_batch(
-                state,
-                chunk,
-                policy,
-                shard_factors=shard_plan.shard_factors,
-            )
-        candidate = self._accumulator.finalize_lot(lot_id, state, policy)
         verdict = self._gate.verify_commit_gate(candidate, shard_plan, self._wal.get_active_snapshot())
         if not verdict.allowed:
             raise PolicyVersionMismatchError(f"Commit gate rejected lot {lot_id}: {verdict.reason}")

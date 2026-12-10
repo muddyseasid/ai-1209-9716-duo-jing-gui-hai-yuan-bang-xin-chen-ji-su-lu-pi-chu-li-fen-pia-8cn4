@@ -3,6 +3,7 @@ from .contracts import (
     FaultReplaySummary,
     FiveWayParityReport,
     ModeOutcome,
+    RecoveryBenchMetrics,
 )
 from .service import RodBenchReplaySuite
 
@@ -11,5 +12,6 @@ __all__ = [
     "FaultReplaySummary",
     "FiveWayParityReport",
     "ModeOutcome",
+    "RecoveryBenchMetrics",
     "RodBenchReplaySuite",
 ]

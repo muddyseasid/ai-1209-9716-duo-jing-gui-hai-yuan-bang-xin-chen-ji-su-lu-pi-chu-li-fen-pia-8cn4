@@ -45,5 +45,20 @@
 - `GET /api/v1/cvd/state` -> `200` 返回当前激活版本、修订号、权重、偏置、已提交步数及最近检查点摘要
 - `POST /api/v1/cvd/batches` -> 请求体包含 `lot_id`, `idempotency_key`, `expected_revision`, `window`, `readings`；成功返回 `200`，版本或修订号冲突返回 `409`，参数校验失败返回 `400`
 - `POST /api/v1/cvd/policies/rollback` -> 请求体包含 `target_revision`, `reason`；成功返回 `200` 并返回被冻结的批次列表，目标修订号不存在返回 `404`
+- `POST /api/v1/cvd/lots/recover` -> 请求体包含 `lots`（每项含 `lot_id`, `window`, `readings`），可选 `expected_revision`, `recovery_id`, `batch_size`；成功返回 `200` 及恢复回执，请求级修订号冲突返回 `409`，参数校验失败返回 `400`
 - `GET /api/v1/cvd/audit` -> `200` 返回近期批次提交记录、隔离/降权计数及策略变更历史
 - 未匹配路径 -> `404 {"error": "not_found", "path": "<path>"}`
+
+## 4. 冻结批次选择性恢复契约 (`/api/v1/cvd/lots/recover`)
+
+撤回（`retract`）与回滚（`rollback`）会级联冻结后续批次。恢复接口按批次逐一核验重新提交的证据，决定哪些炉次可先恢复入账：
+
+- 证据准入门禁（任一不满足则继续冻结并在回执 `still_frozen_lots` 列明原因）：
+  1. `no_evidence_submitted`：未提交读数或时间窗；
+  2. `invalid_evidence_payload`：证据无法解析；
+  3. `evidence_digest_mismatch`：证据的规范摘要与原提交载荷不一致；
+  4. `no_valid_readings_in_window`：窗内无有效读数；
+  5. `feed_ratio_out_of_calibration`：有效读数的 TCS/H2 进料比超出校准带 `[feed_ratio_calibration_min, feed_ratio_calibration_max]`（默认 `[0.10, 0.30]`）；
+  6. `commit_gate_rejected` / `revision_conflict_rollback_interleaved`：门控裁决拒绝或恢复与回滚并发导致乐观锁冲突。
+- 证据准入的炉次在当前激活快照上重跑同一确定性管线（归一化按规范键排序后切片），乱序提交的读数切分结果与整批重算在 `1e-11` 容差内一致；恢复提交在 WAL 事务内复核 `expected_revision`，并发回滚时旧结果不得入账。
+- 回执字段：`restored_lots`（已恢复炉次及新修订号、曲线参数）、`still_frozen_lots`（证据不足继续冻结的炉次及原因）、`skipped_lots`（不存在或非冻结状态的条目）、`remaining_frozen_lots`（台账口径仍冻结的全部炉次）、`active_revision` 与当前曲线参数。

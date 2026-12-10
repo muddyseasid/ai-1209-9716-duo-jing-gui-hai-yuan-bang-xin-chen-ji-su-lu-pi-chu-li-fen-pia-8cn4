@@ -106,6 +106,61 @@ class RetractReceipt:
 
 
 @dataclass(frozen=True)
+class RestoredLotInfo:
+    lot_id: str
+    revision: int
+    policy_version: str
+    valid_samples: int
+    gate_decision: str
+    weights: tuple[float, ...]
+    bias: float
+    step_count: int
+
+    def to_dict(self) -> dict[str, object]:
+        data = asdict(self)
+        data["weights"] = list(self.weights)
+        return data
+
+
+@dataclass(frozen=True)
+class FrozenLotInfo:
+    lot_id: str
+    reason: str
+    detail: str = ""
+
+    def to_dict(self) -> dict[str, object]:
+        return asdict(self)
+
+
+@dataclass(frozen=True)
+class LotRecoveryReceipt:
+    recovery_id: str
+    base_revision: int
+    active_revision: int
+    restored_lots: tuple[RestoredLotInfo, ...]
+    still_frozen_lots: tuple[FrozenLotInfo, ...]
+    skipped_lots: tuple[FrozenLotInfo, ...]
+    remaining_frozen_lots: tuple[str, ...]
+    weights: tuple[float, ...]
+    bias: float
+    step_count: int
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "recovery_id": self.recovery_id,
+            "base_revision": self.base_revision,
+            "active_revision": self.active_revision,
+            "restored_lots": [r.to_dict() for r in self.restored_lots],
+            "still_frozen_lots": [f.to_dict() for f in self.still_frozen_lots],
+            "skipped_lots": [s.to_dict() for s in self.skipped_lots],
+            "remaining_frozen_lots": list(self.remaining_frozen_lots),
+            "weights": list(self.weights),
+            "bias": self.bias,
+            "step_count": self.step_count,
+        }
+
+
+@dataclass(frozen=True)
 class PolicyAuditEntry:
     audit_id: int
     event_type: str

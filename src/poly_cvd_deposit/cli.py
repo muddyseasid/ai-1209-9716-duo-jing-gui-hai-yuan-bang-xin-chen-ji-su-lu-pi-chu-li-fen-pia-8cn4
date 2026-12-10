@@ -23,6 +23,14 @@ def build_parser() -> argparse.ArgumentParser:
     bench_p.add_argument("--items", type=int, default=1500, help="Number of rod readings to process")
     bench_p.add_argument("--batch-size", type=int, default=50, help="Micro-batch slice size")
 
+    rec_p = sub.add_parser(
+        "recovery-bench",
+        help="Benchmark selective frozen-lot recovery (shuffled re-slice vs full-batch recompute)",
+    )
+    rec_p.add_argument("--items", type=int, default=1000, help="Total readings across recovered lots")
+    rec_p.add_argument("--lots", type=int, default=10, help="Number of frozen lots to recover")
+    rec_p.add_argument("--batch-size", type=int, default=50, help="Micro-batch slice size")
+
     fault_p = sub.add_parser(
         "fault-replay",
         aliases=["fuzz"],
@@ -61,6 +69,17 @@ def main(argv: Sequence[str] | None = None) -> int:
         finally:
             coord.close()
         return 0
+
+    if args.command == "recovery-bench":
+        coord = PolyCvdCoordinator(db_path=":memory:")
+        try:
+            metrics = coord.bench_suite.run_recovery_bench(
+                items=args.items, lot_count=args.lots, batch_size=args.batch_size
+            )
+            print(json.dumps(metrics.to_dict(), ensure_ascii=False, indent=2))
+            return 0 if metrics.passed else 1
+        finally:
+            coord.close()
 
     if args.command in {"fault-replay", "fuzz"}:
         coord = PolyCvdCoordinator(db_path=":memory:")

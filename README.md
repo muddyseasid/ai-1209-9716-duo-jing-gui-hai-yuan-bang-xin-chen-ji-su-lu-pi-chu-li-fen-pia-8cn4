@@ -28,6 +28,9 @@ PYTHONPATH=src python3 -m poly_cvd_deposit.cli demo
 # 运行线性时延与内存基准
 PYTHONPATH=src python3 -m poly_cvd_deposit.cli bench --items 1500 --batch-size 50
 
+# 运行冻结批次选择性恢复基准（1000 条读数乱序切分对拍整批重算）
+PYTHONPATH=src python3 -m poly_cvd_deposit.cli recovery-bench --items 1000 --lots 10 --batch-size 50
+
 # 运行五态数值等价与异常回放对拍
 PYTHONPATH=src python3 -m poly_cvd_deposit.cli fault-replay
 
@@ -42,6 +45,7 @@ PYTHONPATH=src python3 -m poly_cvd_deposit.cli serve --host 0.0.0.0 --port 8000
 - `GET /api/v1/cvd/state`：查询当前激活策略版本、修订号、生长曲线参数与检查点水位
 - `POST /api/v1/cvd/batches`：提交还原炉硅芯棒生长批读数并触发聚合、门控与持久化
 - `POST /api/v1/cvd/policies/rollback`：回滚至历史修订号并冻结被取代批次
+- `POST /api/v1/cvd/lots/recover`：按证据选择性恢复被冻结炉次入账，回执列明仍冻结炉次及原因
 - `GET /api/v1/cvd/audit`：获取提交审计记录、隔离计数与批次状态
 
 ## 容器部署

@@ -13,5 +13,7 @@
   "long_tail_floor_weight": 0.35,
   "parity_tolerance": 1e-11,
   "default_weights": [0.42, 0.31, -0.18, 0.14],
-  "default_bias": 0.25
+  "default_bias": 0.25,
+  "feed_ratio_calibration_min": 0.10,
+  "feed_ratio_calibration_max": 0.30
 }

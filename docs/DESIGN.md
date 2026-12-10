@@ -41,3 +41,4 @@ cvd_version_wal   belljar_lot_in
 1. 批次启动时，协调器从 `cvd_version_wal` 获取包含 `policy_version`、`revision`、正则与裁剪参数以及当前曲线权重的不可变快照 `PolicySnapshot`。
 2. `trichloro_norm`、`rod_canonical_agg` 与 `deposition_accum` 在各自的输入输出结构中携带并核对 `policy_version` 与 `revision`。
 3. `popcorn_defect_gate` 在裁决前再次校验候选更新所绑定的版本是否与当前激活版本一致；一旦发生策略回滚或迟到批次撤回，所有依赖旧修订号的批次状态均置为 `FROZEN` 或 `RETRACTED`，后续提交将被门控拒绝。
+4. 级联冻结的批次可通过 `POST /api/v1/cvd/lots/recover` 选择性恢复：协调器对每炉次重新提交的证据做摘要一致性、进料比校准带与门控裁决核验，准入后在当前激活快照上重跑确定性管线并以 `restore_lot` 在 WAL 事务内乐观锁提交；证据不足的炉次保持 `FROZEN` 并列入回执，恢复与回滚并发时旧结果因修订号冲突不得入账。

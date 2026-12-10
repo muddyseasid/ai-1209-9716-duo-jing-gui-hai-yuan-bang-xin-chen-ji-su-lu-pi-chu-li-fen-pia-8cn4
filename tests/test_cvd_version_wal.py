@@ -6,6 +6,8 @@ from poly_cvd_deposit.cvd_version_wal import (
     CvdVersionWalStore,
     IdempotencyConflictError,
     OptimisticLockError,
+    PolicyNotFoundError,
+    PolicyVersionMismatchError,
 )
 
 
@@ -196,6 +198,123 @@ class TestCvdVersionWal(unittest.TestCase):
             commits = {c.lot_id: c.status for c in wal.list_commits()}
             self.assertEqual(commits["LOT-1"], "RETRACTED")
             self.assertEqual(commits["LOT-2"], "FROZEN")
+        finally:
+            wal.close()
+
+    def _commit_pair_and_freeze_second(self, wal: CvdVersionWalStore) -> None:
+        wal.commit_lot(
+            lot_id="LOT-1", idempotency_key="k1", payload_digest="d1",
+            policy_version="cvd-v1.0", expected_revision=1, valid_samples=6,
+            quarantined_shards=0, downweighted_shards=0, gate_decision="COMMIT_APPROVED",
+            weights_after=(0.55, 0.33, -0.16, 0.15), bias_after=0.33, step_increment=1,
+        )
+        wal.commit_lot(
+            lot_id="LOT-2", idempotency_key="k2", payload_digest="d2",
+            policy_version="cvd-v1.0", expected_revision=2, valid_samples=6,
+            quarantined_shards=0, downweighted_shards=0, gate_decision="COMMIT_APPROVED",
+            weights_after=(0.65, 0.35, -0.15, 0.16), bias_after=0.38, step_increment=1,
+        )
+        wal.retract_lot("LOT-1", reason="sensor_calibration_recall")
+
+    def test_restore_frozen_lot_recommits_on_active_revision(self) -> None:
+        wal = CvdVersionWalStore(":memory:")
+        try:
+            self._commit_pair_and_freeze_second(wal)
+            self.assertEqual(wal.list_frozen_lots(), ("LOT-2",))
+            active = wal.get_active_snapshot()
+            receipt = wal.restore_lot(
+                lot_id="LOT-2", payload_digest="d2", policy_version="cvd-v1.0",
+                expected_revision=active.revision, valid_samples=6, quarantined_shards=0,
+                downweighted_shards=0, gate_decision="COMMIT_APPROVED",
+                weights_after=(0.60, 0.34, -0.155, 0.155), bias_after=0.36, step_increment=1,
+            )
+            self.assertFalse(receipt.deduplicated)
+            self.assertEqual(receipt.weights, (0.60, 0.34, -0.155, 0.155))
+            self.assertEqual(wal.list_frozen_lots(), ())
+            record = wal.get_lot_record("LOT-2")
+            self.assertIsNotNone(record)
+            self.assertEqual(record.status, "COMMITTED")
+            self.assertEqual(record.committed_revision, receipt.revision)
+            self.assertEqual(record.base_revision, active.revision)
+            self.assertEqual(wal.get_active_snapshot().step_count, 1)
+        finally:
+            wal.close()
+
+    def test_restore_replay_with_same_digest_is_deduplicated(self) -> None:
+        wal = CvdVersionWalStore(":memory:")
+        try:
+            self._commit_pair_and_freeze_second(wal)
+            active = wal.get_active_snapshot()
+            first = wal.restore_lot(
+                lot_id="LOT-2", payload_digest="d2", policy_version="cvd-v1.0",
+                expected_revision=active.revision, valid_samples=6, quarantined_shards=0,
+                downweighted_shards=0, gate_decision="COMMIT_APPROVED",
+                weights_after=(0.60, 0.34, -0.155, 0.155), bias_after=0.36, step_increment=1,
+            )
+            replay = wal.restore_lot(
+                lot_id="LOT-2", payload_digest="d2", policy_version="cvd-v1.0",
+                expected_revision=active.revision, valid_samples=6, quarantined_shards=0,
+                downweighted_shards=0, gate_decision="COMMIT_APPROVED",
+                weights_after=(0.60, 0.34, -0.155, 0.155), bias_after=0.36, step_increment=1,
+            )
+            self.assertTrue(replay.deduplicated)
+            self.assertEqual(replay.revision, first.revision)
+            self.assertEqual(wal.get_active_snapshot().revision, first.revision)
+            with self.assertRaises(IdempotencyConflictError):
+                wal.restore_lot(
+                    lot_id="LOT-2", payload_digest="d2-tampered", policy_version="cvd-v1.0",
+                    expected_revision=first.revision, valid_samples=6, quarantined_shards=0,
+                    downweighted_shards=0, gate_decision="COMMIT_APPROVED",
+                    weights_after=(0.60, 0.34, -0.155, 0.155), bias_after=0.36, step_increment=1,
+                )
+        finally:
+            wal.close()
+
+    def test_restore_rejects_stale_revision_and_keeps_lot_frozen(self) -> None:
+        wal = CvdVersionWalStore(":memory:")
+        try:
+            self._commit_pair_and_freeze_second(wal)
+            active = wal.get_active_snapshot()
+            wal.rollback_to_revision(active.revision, reason="concurrent_rollback")
+            with self.assertRaises(OptimisticLockError):
+                wal.restore_lot(
+                    lot_id="LOT-2", payload_digest="d2", policy_version="cvd-v1.0",
+                    expected_revision=active.revision, valid_samples=6, quarantined_shards=0,
+                    downweighted_shards=0, gate_decision="COMMIT_APPROVED",
+                    weights_after=(0.60, 0.34, -0.155, 0.155), bias_after=0.36, step_increment=1,
+                )
+            self.assertEqual(wal.list_frozen_lots(), ("LOT-2",))
+            self.assertEqual(wal.get_active_snapshot().weights, active.weights)
+        finally:
+            wal.close()
+
+    def test_restore_rejects_digest_mismatch_retracted_and_unknown_lots(self) -> None:
+        wal = CvdVersionWalStore(":memory:")
+        try:
+            self._commit_pair_and_freeze_second(wal)
+            active = wal.get_active_snapshot()
+            with self.assertRaises(IdempotencyConflictError):
+                wal.restore_lot(
+                    lot_id="LOT-2", payload_digest="wrong-digest", policy_version="cvd-v1.0",
+                    expected_revision=active.revision, valid_samples=6, quarantined_shards=0,
+                    downweighted_shards=0, gate_decision="COMMIT_APPROVED",
+                    weights_after=(0.60, 0.34, -0.155, 0.155), bias_after=0.36, step_increment=1,
+                )
+            with self.assertRaises(PolicyVersionMismatchError):
+                wal.restore_lot(
+                    lot_id="LOT-1", payload_digest="d1", policy_version="cvd-v1.0",
+                    expected_revision=active.revision, valid_samples=6, quarantined_shards=0,
+                    downweighted_shards=0, gate_decision="COMMIT_APPROVED",
+                    weights_after=(0.55, 0.33, -0.16, 0.15), bias_after=0.33, step_increment=1,
+                )
+            with self.assertRaises(PolicyNotFoundError):
+                wal.restore_lot(
+                    lot_id="LOT-GHOST", payload_digest="dg", policy_version="cvd-v1.0",
+                    expected_revision=active.revision, valid_samples=6, quarantined_shards=0,
+                    downweighted_shards=0, gate_decision="COMMIT_APPROVED",
+                    weights_after=(0.55, 0.33, -0.16, 0.15), bias_after=0.33, step_increment=1,
+                )
+            self.assertEqual(wal.list_frozen_lots(), ("LOT-2",))
         finally:
             wal.close()
 

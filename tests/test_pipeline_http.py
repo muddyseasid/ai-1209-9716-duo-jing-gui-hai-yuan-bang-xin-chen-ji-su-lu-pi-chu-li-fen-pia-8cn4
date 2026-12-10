@@ -8,7 +8,11 @@ from poly_cvd_deposit.http_api import create_server, dispatch_request
 
 
 def _sample_payload(lot_id: str, idem_key: str, expected_rev: int = 1) -> bytes:
-    body = {
+    return json.dumps(_sample_body(lot_id, idem_key, expected_rev)).encode("utf-8")
+
+
+def _sample_body(lot_id: str, idem_key: str, expected_rev: int = 1) -> dict:
+    return {
         "lot_id": lot_id,
         "idempotency_key": idem_key,
         "expected_revision": expected_rev,
@@ -32,7 +36,6 @@ def _sample_payload(lot_id: str, idem_key: str, expected_rev: int = 1) -> bytes:
             for i in range(6)
         ],
     }
-    return json.dumps(body).encode("utf-8")
 
 
 class TestPipelineHttp(unittest.TestCase):
@@ -48,6 +51,7 @@ class TestPipelineHttp(unittest.TestCase):
             paths = {r["path"] for r in routes["routes"]}
             self.assertIn("/api/v1/cvd/batches", paths)
             self.assertIn("/api/v1/cvd/policies/rollback", paths)
+            self.assertIn("/api/v1/cvd/lots/recover", paths)
         finally:
             coord.close()
 
@@ -98,6 +102,54 @@ class TestPipelineHttp(unittest.TestCase):
             miss_body = json.dumps({"target_revision": 999}).encode("utf-8")
             code_miss, _ = dispatch_request(coord, "POST", "/api/v1/cvd/policies/rollback", miss_body)
             self.assertEqual(code_miss, 404)
+        finally:
+            coord.close()
+
+    def test_lot_recovery_endpoint_restores_and_reports(self) -> None:
+        coord = PolyCvdCoordinator(":memory:")
+        try:
+            body_a = _sample_body("LOT-A", "ka", 1)
+            body_b = _sample_body("LOT-B", "kb", 2)
+            body_b["readings"] = [
+                {**r, "reading_id": f"RB-{r['reading_id']}", "deposit_rate_um_hr": r["deposit_rate_um_hr"] + 0.4}
+                for r in body_b["readings"]
+            ]
+            dispatch_request(coord, "POST", "/api/v1/cvd/batches", json.dumps(body_a).encode("utf-8"))
+            dispatch_request(coord, "POST", "/api/v1/cvd/batches", json.dumps(body_b).encode("utf-8"))
+            coord.retract_lot("LOT-A", reason="feed_ratio_miscalibration")
+
+            recover_body = json.dumps(
+                {
+                    "lots": [
+                        {"lot_id": "LOT-B", "window": body_b["window"], "readings": body_b["readings"]},
+                        {"lot_id": "LOT-GHOST", "window": body_b["window"], "readings": body_b["readings"]},
+                    ]
+                }
+            ).encode("utf-8")
+            code, receipt = dispatch_request(coord, "POST", "/api/v1/cvd/lots/recover", recover_body)
+            self.assertEqual(code, 200)
+            self.assertEqual([r["lot_id"] for r in receipt["restored_lots"]], ["LOT-B"])
+            self.assertEqual(receipt["still_frozen_lots"], [])
+            self.assertEqual([s["reason"] for s in receipt["skipped_lots"]], ["lot_not_found"])
+            self.assertEqual(receipt["remaining_frozen_lots"], [])
+
+            code_state, state = dispatch_request(coord, "GET", "/api/v1/cvd/state")
+            self.assertEqual(code_state, 200)
+            self.assertEqual(state["active_policy"]["revision"], receipt["active_revision"])
+
+            code_bad, err_bad = dispatch_request(coord, "POST", "/api/v1/cvd/lots/recover", b"{}")
+            self.assertEqual(code_bad, 400)
+            self.assertEqual(err_bad["error"], "bad_request")
+
+            stale_body = json.dumps(
+                {
+                    "expected_revision": 1,
+                    "lots": [{"lot_id": "LOT-B", "window": body_b["window"], "readings": body_b["readings"]}],
+                }
+            ).encode("utf-8")
+            code_stale, err_stale = dispatch_request(coord, "POST", "/api/v1/cvd/lots/recover", stale_body)
+            self.assertEqual(code_stale, 409)
+            self.assertEqual(err_stale["error"], "conflict")
         finally:
             coord.close()
 

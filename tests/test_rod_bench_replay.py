@@ -46,6 +46,28 @@ class TestRodBenchReplay(unittest.TestCase):
         self.assertGreater(metrics.peak_memory_kb, 0.0)
         self.assertGreater(metrics.linear_scaling_ratio, 0.0)
 
+    def test_recovery_bench_1000_readings_within_existing_baseline(self) -> None:
+        suite = RodBenchReplaySuite()
+        metrics = suite.run_recovery_bench(items=1000, lot_count=10, batch_size=50)
+        self.assertEqual(metrics.items, 1000)
+        self.assertTrue(metrics.parity_passed)
+        self.assertLessEqual(metrics.max_weight_diff, 1e-11)
+        self.assertLessEqual(metrics.max_bias_diff, 1e-11)
+        self.assertTrue(metrics.within_memory_baseline)
+        self.assertLessEqual(metrics.peak_memory_kb, metrics.baseline_peak_memory_kb)
+        self.assertTrue(metrics.within_time_baseline)
+        self.assertGreater(metrics.items_per_sec, 0.0)
+        self.assertTrue(metrics.passed)
+
+    def test_cli_recovery_bench_command(self) -> None:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            code = cli_main(["recovery-bench", "--items", "300", "--lots", "5", "--batch-size", "25"])
+        self.assertEqual(code, 0)
+        payload = json.loads(buf.getvalue())
+        self.assertTrue(payload["passed"])
+        self.assertEqual(payload["items"], 300)
+
     def test_cli_demo_bench_and_fault_replay_commands(self) -> None:
         for argv in (["demo"], ["bench", "--items", "200", "--batch-size", "25"], ["fault-replay"]):
             buf = io.StringIO()
